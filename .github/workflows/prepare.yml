@@ -1,0 +1,79 @@
+name: "release: sign flatpak 0.5.0"
+on:
+  push:
+    branches: [build-0.5.0]
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: monoterne/PreviewProMax
+          ref: 117f371a64b90be459438ebdce663db12968f6a0
+          path: upstream
+          persist-credentials: false
+      - name: Install Flatpak tooling and verify release downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flatpak ostree dpkg-dev appstream-compose
+          cd "$RUNNER_TEMP"
+          gh api repos/monoterne/PreviewProMax/releases/tags/v0.5.0 > release.json
+          jq -e '.draft == false and .prerelease == false' release.json
+          for arch in amd64 arm64; do
+            deb="Preview_Pro_Max_0.5.0_${arch}.deb"
+            hash=$(jq -er --arg name "$deb" '.assets[] | select(.name == $name) | .digest | capture("^sha256:(?<hash>[0-9a-f]{64})$").hash' release.json)
+            curl --fail --retry 4 -LsSO "https://github.com/monoterne/PreviewProMax/releases/download/v0.5.0/$deb"
+            printf '%s  %s\n' "$hash" "$deb" | sha256sum --check
+            test "$(dpkg-deb -f "$deb" Version)" = 0.5.0
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+          done
+      - name: Export under the established signing key
+        env:
+          RELEASE_KEY: ${{ secrets.FLATPAK_RELEASE_SIGNING_KEY_050 }}
+        run: |
+          fingerprint=$(cat signing-fingerprint)
+          export GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$RELEASE_KEY" | base64 --decode | gpg --batch --import
+          unset RELEASE_KEY
+          gpg --batch --list-secret-keys "$fingerprint" >/dev/null
+          for arch in amd64 arm64; do
+            bash upstream/packaging/export-flatpak.sh "$RUNNER_TEMP/Preview_Pro_Max_0.5.0_${arch}.deb" "$PWD" "$fingerprint"
+          done
+      - name: Verify the signed channel and both packaged executables
+        run: |
+          ostree --repo=repo fsck
+          git diff --exit-code -- release.gpg
+          id=com.previewpromax.viewer
+          for arch in x86_64 aarch64; do
+            export XDG_DATA_HOME="$RUNNER_TEMP/flatpak-$arch"
+            mkdir -p "$XDG_DATA_HOME"
+            flatpak remote-add --user --gpg-import=release.gpg preview-pro-max "file://$PWD/repo/"
+            flatpak install -y --noninteractive --user --no-deps --arch="$arch" preview-pro-max "$id"
+            expected=$(cat "repo/refs/heads/app/$id/$arch/stable")
+            test "$(flatpak info --user --arch="$arch" --show-commit "$id")" = "$expected"
+            dir=$(flatpak info --user --arch="$arch" --show-location "$id")
+            grep -q 'version="0.5.0"' "$dir/files/share/metainfo/$id.metainfo.xml"
+            deb=amd64
+            if [[ "$arch" = aarch64 ]]; then deb=arm64; fi
+            dpkg-deb -x "$RUNNER_TEMP/Preview_Pro_Max_0.5.0_${deb}.deb" "$RUNNER_TEMP/deb-$deb"
+            cmp "$dir/files/bin/$id" "$RUNNER_TEMP/deb-$deb/usr/bin/preview-pro-max"
+          done
+      - name: Bundle only the distribution changes
+        run: |
+          git add -- repo preview-pro-max.flatpakrepo release.gpg
+          git diff --cached --binary > "$RUNNER_TEMP/flatpak-0.5.0.patch"
+          test -s "$RUNNER_TEMP/flatpak-0.5.0.patch"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-0.5.0
+          path: ${{ runner.temp }}/flatpak-0.5.0.patch
+          if-no-files-found: error
